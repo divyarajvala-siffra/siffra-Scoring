@@ -82,7 +82,7 @@ OUTPUT_JSON = "scores.json"
 # Each key maps to a dimension of the final score. The comment groups below
 # correspond to the seven scoring categories shown in the module docstring.
 
-W_old = {
+W_m1 = {
     # --- Vehicle specs (20 pts total) ---
     "price":            3,  # lower MSRP is better (inverted)
     "range":            3,  # higher EPA range is better
@@ -129,7 +129,7 @@ W_old = {
     "vdp_views":        5,
     "vdp_sessions":     5,
 }
-W = {
+W_m2 = {
     # --- Vehicle specs (55 pts total) ---
     "price":            5,  # lower MSRP is better (inverted)
     "range":            5,  # higher EPA range is better
@@ -175,6 +175,56 @@ W = {
     # --- User engagement (10 pts total) ---
     "vdp_views":        5,
     "vdp_sessions":     5,
+}
+
+W = {
+    # --- Vehicle specs (55 pts total) ---
+    "price":            8,  # lower MSRP is better (inverted)
+    "range":            5,  # higher EPA range is better
+    "self_driving":     2,  # graded by LLM
+    "safety":           3,  # graded by LLM
+    "driver_assist":    3,  # graded by LLM
+    "battery_warranty_miles": 1.5,
+    "battery_warranty_years": 1.5,
+    "mpge":             2,
+    "acceleration":     2,  # 0-60 mph, lower seconds = better (inverted)
+    "cargo_space":      2,
+    "seats":            1, # new
+    "drivetrain":       1, # new
+    "battery_capacity": 1,
+    "battery_type":     1,  # LFP, NCMA, NCM are preferred chemistries
+    "electric_motor":   1,  # quad > tri > dual > single
+    "horsepower":       1,
+    "torque":           1,
+    "battery_volts":    1,
+
+    # --- Charging (8 pts total) ---
+    "home_charging":    4,
+    "public_charging":  7,
+    "peak_dc":          3,
+    "peak_ac":          1,
+    "bidirectional":    2,
+
+    # --- OEM Cash incentive (10 pts total) ---
+    "cash_savings":     5,
+
+    # --- OEM Finance (21 pts total) ---
+    "apr":              6,
+    "finance_down":     2,
+    "finance_payment":  3,
+    "finance_savings":  1,
+
+    # --- OEM Lease (21 pts total) ---
+    "lease_down":       2,
+    "lease_payment":    10,
+    "lease_savings":    1,
+
+    # --- Sales volume (10 pts total) ---
+    "ytd_sales":        12,
+
+    # --- User engagement (10 pts total) ---
+    "vdp_views":        2,
+    "vdp_sessions":     1,
 }
 
 assert sum(W.values()) == 100, f"Weights sum to {sum(W.values())}, expected 100"
@@ -368,6 +418,7 @@ def load_vehicles(engine):
 
             v.active_safety,
             v.driver_assist,
+            v.self_driving,
 
             {', '.join(v_optional)},
 
@@ -461,18 +512,27 @@ def load_incentives(engine):
 
     date_filter = "AND (end_date IS NULL OR end_date >= CURRENT_DATE)" if "end_date" in cols else ""
 
-    def _inc_query(purchase_type):
+    def _inc_query(purchase_type, purchase_sub_type=None):
+        sub_type_filter = ""
+
+        if purchase_sub_type:
+            sub_type_filter = f"""
+                AND (LOWER(purchase_sub_type::text) = '{purchase_sub_type.lower()} OR purchase_sub_type is null)'
+            """
+
         return _safe_query(engine, f"""
-            SELECT {make_col} AS mk, {model_col} AS mo,
-                   MAX(saving_amount) AS max_saving
+            SELECT {make_col} AS mk,
+                {model_col} AS mo,
+                MAX(saving_amount) AS max_saving
             FROM oem_incentive_monthly
-            WHERE LOWER({type_col}::text) = '{purchase_type}'
+            WHERE (LOWER({type_col}::text) = '{purchase_type.lower()}' or {type_col} is null)
+            {sub_type_filter}
             {date_filter}
             GROUP BY {make_col}, {model_col}
         """, f"oem_incentive_monthly ({purchase_type})")
 
-    cash  = {(r["mk"], r["mo"]): r for r in _inc_query("cash")}
-    fin   = {(r["mk"], r["mo"]): r for r in _inc_query("finance")}
+    cash  = {(r["mk"], r["mo"]): r for r in _inc_query('buy',"cash")}
+    fin   = {(r["mk"], r["mo"]): r for r in _inc_query('buy',"finance")}
     lease = {(r["mk"], r["mo"]): r for r in _inc_query("lease")}
 
     return cash, fin, lease
@@ -582,7 +642,10 @@ _STAT_FIELDS = [
     "ac_charge_speed_miles", "ac_charge_percent_duration", "dc_fast_charge_speed_miles", "dc_fast_charge_percent_duration",
     "max_cash_saving", "min_apr", "min_finance_payment", "min_finance_down",
     "max_finance_saving", "min_lease_payment", "min_lease_down", "max_lease_saving",
-    "ytd", "total_views", "total_sessions", 'seating'
+    "ytd", "total_views", "total_sessions", 'seating','battery_warranty_miles','battery_warranty_years'
+]
+_COUNT_FIELDS = [
+    'driver_assist', 'active_safety', 'self_driving'
 ]
 
 
@@ -605,10 +668,46 @@ def compute_stats(vehicles):
     avoid divide-by-zero and score those vehicles at the null_score default.
     """
     stats = {}
+
+    # Numeric fields
     for field in _STAT_FIELDS:
         vals = [x for x in (_f(v.get(field)) for v in vehicles) if x is not None]
-        stats[field] = {"min": min(vals), "max": max(vals)} if vals else {"min": 0.0, "max": 1.0}
+        stats[field] = (
+            {"min": min(vals), "max": max(vals)}
+            if vals
+            else {"min": 0.0, "max": 1.0}
+        )
+
+    # Comma-separated count fields
+    for field in _COUNT_FIELDS:
+        counts = [
+            _count_items(v.get(field))
+            for v in vehicles
+        ]
+        counts = [c for c in counts if c is not None]
+
+        stats[field] = (
+            {"min": min(counts), "max": max(counts)}
+            if counts
+            else {"min": 0, "max": 1}
+        )
+
     return stats
+
+def _count_items(value):
+    """Return number of comma-separated values."""
+    if value is None:
+        return None
+
+    items = [
+        x.strip()
+        for x in str(value).split(",")
+        if x.strip()
+    ]
+
+    return len(items) if items else None
+
+
 
 # ---------------------------------------------------------------------------
 # Normalization helpers
@@ -648,6 +747,29 @@ def _log_norm(val, hi, weight, null_score=0.0):
 # Category scorers
 # ---------------------------------------------------------------------------
 
+import re
+
+def _adas_score(value, weight):
+    if not value:
+        return 0.0
+
+    text = re.sub(r"[\s\-]", "", str(value).lower())
+
+    tiers = [
+        (["autopilot", "cruise", "handsfree", "highway", "drive"], 1.0),
+        (["emergency", "brake", "collision", "blindspot", "road", "traffic"], 2/3),
+        (["lane", "park"], 1/3),
+    ]
+
+    score = 0.0
+
+    for keywords, ratio in tiers:
+        if any(keyword in text for keyword in keywords):
+            score = max(score, weight * ratio)
+
+    return round(score, 4)
+
+
 def score_vehicle(v, s):
     """
     Score all vehicle-spec dimensions (20 pts max).
@@ -662,9 +784,21 @@ def score_vehicle(v, s):
     out["seats"] = _norm(v["seating"], s["seating"]["min"], s["seating"]["max"], W["seats"])
 
     # Placeholders — filled in by batch_llm_scores()
-    out["driver_assist"] = 0.0
-    out["safety"]        = 0.0
+    # out["driver_assist"] = 0.0
+    # out["safety"]        = 0.0
 
+    # out["driver_assist"]    = _norm(_count_items(v.get("driver_assist")),  s["driver_assist"]["min"],  s["driver_assist"]["max"],  W["driver_assist"])
+    # out["safety"]           = _norm(_count_items(v.get("active_safety")),  s["active_safety"]["min"],  s["active_safety"]["max"],  W["safety"])
+
+
+    out["driver_assist"] = _adas_score(
+        v.get("driver_assist"),
+        W["driver_assist"]
+    )
+
+    out["safety"] = 0 if _count_items(v.get("active_safety")) is None else W["safety"] if _count_items(v.get("active_safety")) > 0 else 0 
+
+    out["self_driving"]     = 0 if _count_items(v.get("self_driving")) is None else W["self_driving"] if _count_items(v.get("self_driving")) > 0 else 0 
     out["acceleration"]     = _norm(v["acceleration"], s["acceleration"]["min"], s["acceleration"]["max"], W["acceleration"], invert=True, null_score=W["acceleration"] * 0.5)
     out["cargo_space"]      = _norm(v["cargo_space"],  s["cargo_space"]["min"],  s["cargo_space"]["max"],  W["cargo_space"])
     out["horsepower"]       = _norm(v["max_hp"],       s["max_hp"]["min"],       s["max_hp"]["max"],       W["horsepower"])
@@ -678,21 +812,19 @@ def score_vehicle(v, s):
 
     # Battery chemistry: LFP/NCMA/NCM are preferred for longevity and safety
     btype = str(v.get("battery_type") or "").strip().upper()
-    high_types = ["LFP", "NCMA", "NCM"]
+    high_types = ["LFP", "NCMA", "NCM","NCA", "NMC"]
     btype_ratio = 1.0 if any(t in btype for t in high_types) else (0.5 if btype else 0.0)
     out["battery_type"] = round(btype_ratio * W["battery_type"], 4)
 
     drivetrain = str(v.get("drivetrain") or "").lower()
     drive_list = [d.strip() for d in drivetrain.split(",") if d.strip()]
 
-    if "all-wheel drive" in drive_list:
-        drivetrain_ratio = 1.0
-    elif "rear-wheel drive" in drive_list:
-        drivetrain_ratio = 0.75
-    elif "front-wheel drive" in drive_list:
-        drivetrain_ratio = 0.5
-    else:
+    if drivetrain is None:
         drivetrain_ratio = 0.0
+    elif drivetrain in drive_list:
+        drivetrain_ratio = 1.0
+    else:
+        drivetrain_ratio = 0.5
 
     out["drivetrain"] = round(drivetrain_ratio * W["drivetrain"], 4)
 
@@ -704,11 +836,17 @@ def score_vehicle(v, s):
     miles = _f(v.get("battery_warranty_miles"))
     years = _f(v.get("battery_warranty_years"))
     if miles is None and years is None:
-        out["battery_warranty"] = 0.0
+        out["battery_warranty_miles"] = 0.0
+        out["battery_warranty_years"] = 0.0
     else:
-        miles_ratio = min((_f(miles) or 0) / 150_000, 1.0)
-        years_ratio = min((_f(years) or 0) / 10,      1.0)
-        out["battery_warranty"] = round(max(miles_ratio, years_ratio) * W["battery_warranty"], 4)
+        # miles_ratio = min((_f(miles) or 0) / 150_000, 1.0)
+        # years_ratio = min((_f(years) or 0) / 10,      1.0)
+
+        # out["battery_warranty"] = round(max(miles_ratio, years_ratio) * W["battery_warranty"], 4)
+        out["battery_warranty_miles"] = W["battery_warranty_miles"] if s["battery_warranty_miles"]["max"] == miles else 1 if miles > 0 else 0
+        out["battery_warranty_years"] = W["battery_warranty_years"] if s["battery_warranty_years"]["max"] == years else 1 if years > 0 else 0
+        # out["battery_warranty_miles"] = _norm(miles, s["battery_warranty_miles"]["min"], s["battery_warranty_miles"]["max"], W["battery_warranty_miles"])
+        # out["battery_warranty_years"] = _norm(years, s["battery_warranty_years"]["min"], s["battery_warranty_years"]["max"], W["battery_warranty_years"])
 
     return out
 
@@ -811,9 +949,9 @@ def score_sales_engagement(v, s):
     and 200k it matters less. VDP uses linear normalization.
     """
     out = {}
-    out["ytd_sales"]    = _log_norm(v.get("ytd"),            s["ytd"]["max"],            W["ytd_sales"],   null_score=1.0)
-    out["vdp_views"]    = _norm(v.get("total_views"),    s["total_views"]["min"],    s["total_views"]["max"],    W["vdp_views"],    null_score=1.0)
-    out["vdp_sessions"] = _norm(v.get("total_sessions"), s["total_sessions"]["min"], s["total_sessions"]["max"], W["vdp_sessions"], null_score=1.0)
+    out["ytd_sales"]    = _log_norm(v.get("ytd"),            s["ytd"]["max"],            W["ytd_sales"],   null_score=0.0)
+    out["vdp_views"]    = _norm(v.get("total_views"),    s["total_views"]["min"],    s["total_views"]["max"],    W["vdp_views"],    null_score=0.0)
+    out["vdp_sessions"] = _norm(v.get("total_sessions"), s["total_sessions"]["min"], s["total_sessions"]["max"], W["vdp_sessions"], null_score=0.0)
     return out
 
 # ---------------------------------------------------------------------------
@@ -1107,11 +1245,13 @@ def main():
     stats = compute_stats(vehicles)
 
     log.info("[LLM] Bulk scoring safety & driver assist via local model array...")
-    llm_scores, skipped = batch_llm_scores(vehicles)
+    # llm_scores, skipped = batch_llm_scores(vehicles)
 
     # --- Find the "Best in Database" for relative scoring ---
-    max_safety_in_db = max([s["safety_score"] for s in llm_scores.values()] or [1.0])
-    max_assist_in_db = max([s["driver_assist_score"] for s in llm_scores.values()] or [1.0])
+    # max_safety_in_db = max([s["safety_score"] for s in llm_scores.values()] or [1.0])
+    # max_assist_in_db = max([s["driver_assist_score"] for s in llm_scores.values()] or [1.0])
+    max_safety_in_db = 0
+    max_assist_in_db = 0
     
     if max_safety_in_db == 0: max_safety_in_db = 1.0
     if max_assist_in_db == 0: max_assist_in_db = 1.0
@@ -1123,7 +1263,7 @@ def main():
         vid = v["vehicle_id"]
         
         # Grab the score from our bulk LLM dictionary (fallback to 0.5 if missing)
-        llm = llm_scores.get(vid, {"safety_score": 0.5, "driver_assist_score": 0.5})
+        # llm = llm_scores.get(vid, {"safety_score": 0.5, "driver_assist_score": 0.5})
 
         s_veh  = score_vehicle(v, stats)
         s_chr  = score_charging(v, stats)
@@ -1131,11 +1271,13 @@ def main():
         s_sal  = score_sales_engagement(v, stats)
 
         # Apply the Normalized LLM Scores
-        normalized_safety = (llm["safety_score"] / max_safety_in_db)
-        s_veh["safety"] = round(normalized_safety * W["safety"], 4)
+        # normalized_safety = (llm["safety_score"] / max_safety_in_db)
+        normalized_safety = 0
+        # s_veh["safety"] = round(normalized_safety * W["safety"], 4)
         
-        normalized_assist = (llm["driver_assist_score"] / max_assist_in_db)
-        s_veh["driver_assist"] = round(normalized_assist * W["driver_assist"], 4)
+        # normalized_assist = (llm["driver_assist_score"] / max_assist_in_db)
+        normalized_assist = 0
+        # s_veh["driver_assist"] = round(normalized_assist * W["driver_assist"], 4)
 
         all_scores = {**s_veh, **s_chr, **s_deal, **s_sal}
 
@@ -1199,7 +1341,7 @@ def main():
         f"\n✓ Scored {len(scored)} vehicles  "
         f"min={min(scores):.2f}  max={max(scores):.2f}  avg={sum(scores)/len(scores):.2f}"
     )
-    log.info(f"  LLM calls: Batched drastically! ({skipped} vehicles skipped — empty text fields)")
+    # log.info(f"  LLM calls: Batched drastically! ({skipped} vehicles skipped — empty text fields)")
     log.info(f"  Output: {OUTPUT_FILE}")
 
 
