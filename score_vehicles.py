@@ -517,7 +517,7 @@ def load_incentives(engine):
 
         if purchase_sub_type:
             sub_type_filter = f"""
-                AND (LOWER(purchase_sub_type::text) = '{purchase_sub_type.lower()} OR purchase_sub_type is null)'
+                AND (LOWER(purchase_sub_type::text) = '{purchase_sub_type.lower()}' OR purchase_sub_type is null)
             """
 
         return _safe_query(engine, f"""
@@ -532,6 +532,7 @@ def load_incentives(engine):
         """, f"oem_incentive_monthly ({purchase_type})")
 
     cash  = {(r["mk"], r["mo"]): r for r in _inc_query('buy',"cash")}
+    log.warning(f"[WARN] {cash}")
     fin   = {(r["mk"], r["mo"]): r for r in _inc_query('buy',"finance")}
     lease = {(r["mk"], r["mo"]): r for r in _inc_query("lease")}
 
