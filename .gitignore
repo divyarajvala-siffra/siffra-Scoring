@@ -40,3 +40,6 @@ htmlcov/
 
 /scores.csv
 /scores.json
+
+/logs/*
+!/logs/index.html
