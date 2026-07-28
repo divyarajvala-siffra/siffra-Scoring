@@ -192,7 +192,7 @@ W = {
     "battery_warranty_years": 1.5,
     "mpge":             2,
     "acceleration":     2,  # 0-60 mph, lower seconds = better (inverted)
-    "cargo_space":      2,
+    # "cargo_space":      2,
     "seats":            1, # new
     "drivetrain":       1, # new
     "battery_capacity": 1,
@@ -203,10 +203,10 @@ W = {
     "battery_volts":    1,
 
     # --- Charging (8 pts total) ---
-    "home_charging":    4,
-    "public_charging":  7,
-    "peak_dc":          3,
-    "peak_ac":          1,
+    "home_charging":    5,
+    "public_charging":  10,
+    # "peak_dc":          3,
+    # "peak_ac":          1,
     "bidirectional":    2,
 
     # --- OEM Cash incentive (10 pts total) ---
@@ -224,7 +224,7 @@ W = {
     "lease_savings":    1,
 
     # --- Sales volume (10 pts total) ---
-    "ytd_sales":        12,
+    "ytd_sales":        14,
 
     # --- User engagement (10 pts total) ---
     "vdp_views":        2,
@@ -242,7 +242,7 @@ null_W = {
     "battery_warranty_years": 50,
     "mpge":             50,
     "acceleration":     50,  # 0-60 mph, lower seconds = better (inverted)
-    "cargo_space":      50,
+    # "cargo_space":      50,
     "seats":            'error', # new
     "drivetrain":       50, # new
     "battery_capacity": 50,
@@ -255,8 +255,8 @@ null_W = {
     # --- Charging (8 pts total) ---
     "home_charging":    50,
     "public_charging":  50,
-    "peak_dc":          50,
-    "peak_ac":          50,
+    # "peak_dc":          50,
+    # "peak_ac":          50,
     "bidirectional":    0,
 
     # --- OEM Cash incentive (10 pts total) ---
@@ -466,7 +466,6 @@ def load_vehicles(engine):
             ) AS max_hp,
             v.battery_capacity,
             v.battery_type,
-            v.cargo_space,
 
             v.active_safety,
             v.driver_assist,
@@ -596,11 +595,50 @@ def load_incentives(engine):
 
 
 def load_sales(engine):
-    """Return peak YTD sales figure per (make, model)."""
+    """Return latest available quarter sales per (make, model)."""
     rows = _safe_query(engine, """
-        SELECT make, model, MAX(ytd) AS ytd
+        WITH latest_year AS (
+            SELECT MAX(year) AS yr
+            FROM vehicle_sales
+        ),
+        latest_quarter AS (
+            SELECT
+                CASE
+                    WHEN EXISTS (
+                        SELECT 1
+                        FROM vehicle_sales v
+                        JOIN latest_year y ON v.year = y.yr
+                        WHERE q4 IS NOT NULL
+                    ) THEN 'q4'
+                    WHEN EXISTS (
+                        SELECT 1
+                        FROM vehicle_sales v
+                        JOIN latest_year y ON v.year = y.yr
+                        WHERE q3 IS NOT NULL
+                    ) THEN 'q3'
+                    WHEN EXISTS (
+                        SELECT 1
+                        FROM vehicle_sales v
+                        JOIN latest_year y ON v.year = y.yr
+                        WHERE q2 IS NOT NULL
+                    ) THEN 'q2'
+                    ELSE 'q1'
+                END AS quarter
+        )
+        SELECT
+            make,
+            model,
+            MAX(
+                CASE latest_quarter.quarter
+                    WHEN 'q4' THEN COALESCE(q4, 0)
+                    WHEN 'q3' THEN COALESCE(q3, 0)
+                    WHEN 'q2' THEN COALESCE(q2, 0)
+                    ELSE COALESCE(q1, 0)
+                END
+            ) AS quarter_sales
         FROM vehicle_sales
-        WHERE year = (SELECT MAX(year) FROM vehicle_sales)
+        JOIN latest_year ON vehicle_sales.year = latest_year.yr
+        CROSS JOIN latest_quarter
         GROUP BY make, model
     """, "vehicle_sales")
 
@@ -678,7 +716,7 @@ def load_all(engine):
             "min_finance_down":    fin.get("min_finance_down"),
             "min_lease_payment":   lea.get("min_lease_payment"),
             "min_lease_down":      lea.get("min_lease_down"),
-            "ytd":                 sal.get("ytd"),
+            "quarter_sales":       sal.get("quarter_sales"),
             "total_views":         vd.get("total_views"),
             "total_sessions":      vd.get("total_sessions"),
             "max_cash_saving":     ci.get("max_saving"),
@@ -694,13 +732,13 @@ def load_all(engine):
 
 # Fields we normalize — must be numeric and comparable across vehicles
 _STAT_FIELDS = [
-    "base_msrp", "range_high", "acceleration", "cargo_space", "max_hp",
+    "base_msrp", "range_high", "acceleration", "max_hp",
     "battery_capacity", "battery_voltage", "torque", "mpge_combined",
     "vehicle_peak_charge_rate", "onboard_charger_capacity",
     "ac_charge_speed_miles", "ac_charge_percent_duration", "dc_fast_charge_speed_miles", "dc_fast_charge_percent_duration",
     "max_cash_saving", "min_apr", "min_finance_payment", "min_finance_down",
     "max_finance_saving", "min_lease_payment", "min_lease_down", "max_lease_saving",
-    "ytd", "total_views", "total_sessions", 'seating','battery_warranty_miles','battery_warranty_years'
+    "quarter_sales", "total_views", "total_sessions", 'seating','battery_warranty_miles','battery_warranty_years'
 ]
 _COUNT_FIELDS = [
     'driver_assist', 'active_safety', 'self_driving'
@@ -831,16 +869,16 @@ def _adas_score(value, weight, null_score):
     text = re.sub(r"[\s\-]", "", str(value).lower())
 
     tiers = [
-        (["autopilot", "cruise", "handsfree", "highway", "drive"], 1.0),
-        (["emergency", "brake", "collision", "blindspot", "road", "traffic"], 2/3),
-        (["lane", "park"], 1/3),
+        (["autopilot", "cruise", "handsfree", "highway", "drive"], 100),
+        (["emergency", "brake", "collision", "blindspot", "road", "traffic"], 66.7),
+        (["lane", "park"], 33.3),
     ]
 
     score = 0.0
 
-    for keywords, ratio in tiers:
+    for keywords, percent in tiers:
         if any(keyword in text for keyword in keywords):
-            score = max(score, weight * ratio)
+            score = max(score, weight * (percent / 100))
 
     return round(score, 4)
 
@@ -854,23 +892,57 @@ def score_vehicle(v, s):
     """
     out = {}
 
-    if v["base_msrp"] is None and null_W['price'] is None:
-        log_norm_error(f"price can not be null vehicle: {v['vehicle_id']}",v)
+    if v["base_msrp"] is None and null_W['price'] == 'error':
+        log_norm_error(f"price can not be null vehicle: {v['vehicle_id']}", v)
         out["price"] = 0
+    elif v["base_msrp"] is None:
+        out["price"] = clc_default(W["price"], null_W["price"])
     else:
-        out["price"] = _norm(v["base_msrp"], s["base_msrp"]["min"], s["base_msrp"]["max"], W["price"], null_score=null_W['price'], invert=True)
+        price = v["base_msrp"]
+
+        if price < 30000:
+            ratio = 1.00      # 100%
+        elif price <= 50000:
+            ratio = 0.90      # 90%
+        elif price <= 80000:
+            ratio = 0.75      # 75%
+        elif price <= 100000:
+            ratio = 0.50      # 50%
+        else:
+            ratio = 0.25      # 25%
+
+        out["price"] = round(W["price"] * ratio, 4)
 
     if v["range_high"] is None and null_W['range'] is None:
-        log_norm_error(f"range can not be null vehicle: {v['vehicle_id']}",v)
+        log_norm_error(f"range can not be null vehicle: {v['vehicle_id']}", v)
         out["range"] = 0
-    else: 
-        out["range"] = _norm(v["range_high"], s["range_high"]["min"], s["range_high"]["max"], W["range"], null_score=null_W['range'])
+    else:
+        range_high = v["range_high"] or 0
+
+        if range_high >= 300:
+            out["range"] = W["range"]          # 100%
+        elif range_high >= 200:
+            out["range"] = W["range"] * 0.5    # 50%
+        else:
+            out["range"] = W["range"] * 0.2    # 20%
+
+        # If you still want null_score handling when range_high is None
+        if v["range_high"] is None:
+            out["range"] = clc_default(W["range"], null_W["range"])
    
     if v["seating"] is None and null_W['seats'] is None:
         log_norm_error(f"seats can not be null vehicle: {v['vehicle_id']}",v)
         out["seats"] = 0
     else: 
-        out["seats"] = _norm(v["seating"], s["seating"]["min"], s["seating"]["max"], W["seats"], null_score=null_W['seats'])
+        if float(v["seating"]) > 5:
+            out["seats"] = W["seats"]
+        elif float(v["seating"]) >= 3 and float(v["seating"]) <= 5:
+            out["seats"] = (float(W["seats"]) * 50) / 100
+        else:
+            out["seats"] = (float(W["seats"]) * 25) / 100
+
+
+        # out["seats"] = _norm(v["seating"], s["seating"]["min"], s["seating"]["max"], W["seats"], null_score=null_W['seats'])
 
     # Placeholders — filled in by batch_llm_scores()
     # out["driver_assist"] = 0.0
@@ -882,11 +954,10 @@ def score_vehicle(v, s):
         null_W['driver_assist']
     )
 
-    out["safety"] = 0 if _count_items(v.get("active_safety")) is None else W["safety"] if _count_items(v.get("active_safety")) > 0 else clc_default(W["safety"],null_W['safety'])
+    out["safety"] =  clc_default(W["safety"],null_W['safety']) if _count_items(v.get("active_safety")) is None else W["safety"]  
 
     out["self_driving"]     = clc_default(W["self_driving"],null_W['self_driving']) if _count_items(v.get("self_driving")) is None else W["self_driving"] if _count_items(v.get("self_driving")) > 0 else clc_default(W["self_driving"],null_W['self_driving'])
     out["acceleration"]     = _norm(v["acceleration"], s["acceleration"]["min"], s["acceleration"]["max"], W["acceleration"], null_score=null_W['acceleration'], invert=True)
-    out["cargo_space"]      = _norm(v["cargo_space"],  s["cargo_space"]["min"],  s["cargo_space"]["max"],  W["cargo_space"], null_score=null_W['cargo_space'])
     out["horsepower"]       = _norm(v["max_hp"],       s["max_hp"]["min"],       s["max_hp"]["max"],       W["horsepower"], null_score=null_W['horsepower'])
     out["battery_capacity"] = _norm(v["battery_capacity"], s["battery_capacity"]["min"], s["battery_capacity"]["max"], W["battery_capacity"], null_score=null_W['battery_capacity'])
 
@@ -901,27 +972,31 @@ def score_vehicle(v, s):
 
     # Battery chemistry: LFP/NCMA/NCM are preferred for longevity and safety
     btype = str(v.get("battery_type") or "").strip().upper()
-    high_types = ["LFP", "NCMA", "NCM","NCA", "NMC"]
-    btype_ratio = 1.0 if any(t in btype for t in high_types) else (0.5 if btype else 0.0)
-    out["battery_type"] = round(btype_ratio * W["battery_type"], 4)
-
     if v.get("battery_type") is None:
-        out["battery_type"] = clc_default(W["battery_type"],null_W['battery_type'])
+        out["battery_type"] = clc_default(W["battery_type"], null_W["battery_type"])
+    else:
+        high_types = ["LFP", "NCMA", "NCM", "NCA", "NMC"]
+
+        battery_percent = (
+            100
+            if any(t in btype for t in high_types)
+            else 50
+        )
+
+        out["battery_type"] = round(
+            W["battery_type"] * (battery_percent / 100),
+            4
+        )
 
     drivetrain = str(v.get("drivetrain") or "").lower()
     drive_list = [d.strip() for d in drivetrain.split(",") if d.strip()]
 
     if drivetrain is None:
-        drivetrain_ratio = clc_default(W["drivetrain"],null_W['drivetrain'])
-    elif drivetrain in drive_list:
-        drivetrain_ratio = 1.0
+        out["drivetrain"] = clc_default(W["drivetrain"], null_W["drivetrain"])
+    elif 'all-wheel drive' in drive_list:
+        out["drivetrain"] = W["drivetrain"]  # 100%
     else:
-        drivetrain_ratio = 0.5
-
-    if v.get("drivetrain") is None:
-        out["drivetrain"] = clc_default(W["drivetrain"],null_W['drivetrain'])
-    else:
-        out["drivetrain"] = round(drivetrain_ratio * W["drivetrain"], 4)
+        out["drivetrain"] = round(W["drivetrain"] * (50 / 100), 4)  # 50%
 
     out["battery_volts"] = _norm(v.get("battery_voltage"),  s["battery_voltage"]["min"],  s["battery_voltage"]["max"],  W["battery_volts"], null_score=null_W['battery_volts'])
     out["torque"]        = _norm(v.get("torque"),           s["torque"]["min"],           s["torque"]["max"],           W["torque"], null_score=null_W['torque'])
@@ -936,8 +1011,22 @@ def score_vehicle(v, s):
     else:
         # miles_ratio = min((_f(miles) or 0) / 150_000, 1.0)
         # years_ratio = min((_f(years) or 0) / 10,      1.0)
-        out["battery_warranty_miles"] = W["battery_warranty_miles"] if s["battery_warranty_miles"]["max"] == miles else 1 if miles > 0 else clc_default(W["battery_warranty_miles"],null_W['battery_warranty_miles'])
-        out["battery_warranty_years"] = W["battery_warranty_years"] if s["battery_warranty_years"]["max"] == years else 1 if years > 0 else clc_default(W["battery_warranty_years"],null_W['battery_warranty_years'])
+        out["battery_warranty_miles"] = (
+            W["battery_warranty_miles"]
+            if s["battery_warranty_miles"]["max"] == miles
+            else W["battery_warranty_miles"] * (66.67 / 100)
+            if miles > 0
+            else clc_default(W["battery_warranty_miles"], null_W["battery_warranty_miles"])
+        )
+
+        out["battery_warranty_years"] = (
+            W["battery_warranty_years"]
+            if s["battery_warranty_years"]["max"] == years
+            else W["battery_warranty_years"] * (66.67 / 100)
+            if years > 0
+            else clc_default(W["battery_warranty_years"], null_W["battery_warranty_years"])
+        )
+
     return out
 
 
@@ -954,25 +1043,31 @@ def score_charging(v, s):
     # Home charging (L2)
     ac_speed = _f(v.get("ac_charge_speed_miles"))
     ac_time  = _f(v.get("ac_charge_percent_duration"))
-    if ac_speed is not None and s["ac_charge_speed_miles"]["max"] > s["ac_charge_speed_miles"]["min"]:
-        out["home_charging"] = _norm(ac_speed, s["ac_charge_speed_miles"]["min"], s["ac_charge_speed_miles"]["max"], W["home_charging"], null_score=null_W['home_charging'])
-    elif ac_time is not None:
-        out["home_charging"] = _norm(ac_time, s["ac_charge_percent_duration"]["min"], s["ac_charge_percent_duration"]["max"], W["home_charging"], null_score=null_W['home_charging'], invert=True)
+    if ac_time is not None:
+        if ac_time > 50:
+            out["home_charging"] = W["home_charging"]          # 100%
+        elif ac_time >= 30:
+            out["home_charging"] = W["home_charging"] * 0.8    # 80%
+        else:
+            out["home_charging"] = W["home_charging"] * 0.5    # 50%
     else:
-        out["home_charging"] = clc_default(W["home_charging"],null_W['home_charging'])
+        out["home_charging"] = clc_default(W["home_charging"], null_W["home_charging"])
 
     # Public DC fast charging
     dc_speed = _f(v.get("dc_fast_charge_speed_miles"))
     dc_time  = _f(v.get("dc_fast_charge_percent_duration"))
-    if dc_speed is not None and s["dc_fast_charge_speed_miles"]["max"] > s["dc_fast_charge_speed_miles"]["min"]:
-        out["public_charging"] = _norm(dc_speed, s["dc_fast_charge_speed_miles"]["min"], s["dc_fast_charge_speed_miles"]["max"], W["public_charging"], null_score=null_W['public_charging'])
-    elif dc_time is not None:
-        out["public_charging"] = _norm(dc_time, s["dc_fast_charge_percent_duration"]["min"], s["dc_fast_charge_percent_duration"]["max"], W["public_charging"], null_score=null_W['public_charging'], invert=True)
+    if dc_time is not None:
+        if dc_time > 15:
+            out["public_charging"] = W["public_charging"]          # 100%
+        elif dc_time >= 10:
+            out["public_charging"] = W["public_charging"] * 0.8    # 80%
+        else:
+            out["public_charging"] = W["public_charging"] * 0.5    # 50%
     else:
-        out["public_charging"] = clc_default(W["public_charging"],null_W['public_charging'])
+        out["public_charging"] = clc_default(W["public_charging"], null_W["public_charging"])
 
-    out["peak_dc"]       = _norm(v.get("vehicle_peak_charge_rate"), s["vehicle_peak_charge_rate"]["min"], s["vehicle_peak_charge_rate"]["max"], W["peak_dc"], null_score=null_W['peak_dc'])
-    out["peak_ac"]       = _norm(v.get("onboard_charger_capacity"),  s["onboard_charger_capacity"]["min"],  s["onboard_charger_capacity"]["max"],  W["peak_ac"], null_score=null_W['peak_ac'])
+    # out["peak_dc"]       = _norm(v.get("vehicle_peak_charge_rate"), s["vehicle_peak_charge_rate"]["min"], s["vehicle_peak_charge_rate"]["max"], W["peak_dc"], null_score=null_W['peak_dc'])
+    # out["peak_ac"]       = _norm(v.get("onboard_charger_capacity"),  s["onboard_charger_capacity"]["min"],  s["onboard_charger_capacity"]["max"],  W["peak_ac"], null_score=null_W['peak_ac'])
     out["bidirectional"] = float(W["bidirectional"]) if v.get("bi_directional_charging") else clc_default(W["bidirectional"],null_W['bidirectional'])
 
     return out
@@ -1039,7 +1134,7 @@ def score_sales_engagement(v, s):
     and 200k it matters less. VDP uses linear normalization.
     """
     out = {}
-    out["ytd_sales"]    = _log_norm(v.get("ytd"),            s["ytd"]["max"],            W["ytd_sales"], null_score=null_W['ytd_sales'])
+    out["ytd_sales"]    = _log_norm(v.get("quarter_sales"),            s["quarter_sales"]["max"],            W["ytd_sales"], null_score=null_W['ytd_sales'])
     out["vdp_views"]    = _norm(v.get("total_views"),    s["total_views"]["min"],    s["total_views"]["max"],    W["vdp_views"], null_score=null_W['vdp_views'])
     out["vdp_sessions"] = _norm(v.get("total_sessions"), s["total_sessions"]["min"], s["total_sessions"]["max"], W["vdp_sessions"], null_score=null_W['vdp_sessions'])
     return out
